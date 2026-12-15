@@ -21,7 +21,7 @@ If this project saves you time, [give it a star](https://github.com/swarnava-dut
 - Creates a print-ready PDF with questions, answer choices, correct answers, explanations, topics, and available images
 - Keeps each question and its answer together where possible
 - Resumes interrupted downloads instead of starting over
-- Reuses completed downloads for faster repeat runs
+- Reuses completed downloads for up to 10 days, then fetches fresh questions from the source
 - Shows live progress, speed, elapsed time, and ETA
 - Uses a gentle request rate of one request at a time
 - Requires no npm packages
@@ -109,6 +109,8 @@ node app.mjs AZ-900
 5. Uses Edge or Chrome in headless mode to render the final A4 document.
 
 Only the finished PDF is placed under `output/`. Working files stay under `.cache/`, and both directories are ignored by Git.
+
+Cached questions expire 10 days after they were downloaded. Running the same exam again before expiry reuses the cache without extending its lifetime. At 10 days or later, the next run downloads fresh questions from the original site. Expired checkpoints are also ignored. Use `--refresh` to download again at any time.
 
 ## Run the checks
 

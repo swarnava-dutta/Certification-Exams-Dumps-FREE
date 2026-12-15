@@ -9,6 +9,7 @@ const ORIGIN = SOURCE_ORIGIN;
 const DIRECTORY_URL = `${ORIGIN}/exams`;
 const DEFAULT_EXAM = "AI-103";
 const DEFAULT_REQUEST_DELAY_MS = 1_500;
+const QUESTION_CACHE_TTL_MS = 10 * 24 * 60 * 60 * 1_000;
 const USER_AGENT = "Mozilla/5.0 (compatible; Exam PDF Maker/1.0; personal study use)";
 const ORIGIN_HOST = new URL(ORIGIN).hostname;
 
@@ -880,8 +881,13 @@ export function stripSourceMetadata(data) {
   };
 }
 
+function isCacheFresh(cache) {
+  const age = Date.now() - Date.parse(cache?.scrapedAt);
+  return Number.isFinite(age) && age >= 0 && age < QUESTION_CACHE_TTL_MS;
+}
+
 export function completeCachedExam(cache, requestedExam, provider) {
-  if (!cache || !Array.isArray(cache.questions) || cache.questions.length !== cache.questionCount) return false;
+  if (!isCacheFresh(cache) || !Array.isArray(cache.questions) || cache.questions.length !== cache.questionCount) return false;
   if (Number(cache.declaredQuestionCount) > cache.questionCount) return false;
   const numbers = new Set(cache.questions.map((question) => question.number));
   const ids = new Set(cache.questions.map((question) => question.id));
@@ -910,7 +916,7 @@ async function readJsonFile(filename) {
 }
 
 export function resumeState(cache, exam) {
-  if (!cache || !Array.isArray(cache.questions)) return null;
+  if (!isCacheFresh(cache) || !Array.isArray(cache.questions)) return null;
   const identity = storedExamIdentity(cache);
   if (!identity || normalized(identity.provider) !== normalized(exam.provider)) return null;
   if (normalized(identity.name) !== normalized(exam.name)) return null;
@@ -960,7 +966,8 @@ export async function scrape(options) {
 
   const fetcher = createFetcher({ requestDelayMs: settings.requestDelayMs });
   const previewFile = process.env.EXAM_PREVIEW_FILE?.trim();
-  const savedPreview = settings.refresh ? null : await readJsonFile(previewFile);
+  const preview = settings.refresh ? null : await readJsonFile(previewFile);
+  const savedPreview = isCacheFresh(preview) ? preview : null;
   const savedIdentity = storedExamIdentity(savedPreview);
   const canResume = Boolean(
     savedIdentity &&

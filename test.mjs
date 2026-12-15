@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildHtml, parseArgs, renderPdf, validateExamCode } from "./app.mjs";
@@ -14,6 +14,7 @@ import {
   isAllowedHost,
   resolveExam,
   resumeState,
+  scrape,
   SOURCE_ORIGIN,
   stripSourceMetadata,
 } from "./scraper.mjs";
@@ -63,8 +64,11 @@ assert.throws(
 assert.match(deriveAnswers({ blanks: [{ label: "Action", answer: "Block" }] })[0], /Action.*Block/);
 assert.deepEqual(deriveAnswers({ choices: [{ text: "A", correct: true }, { text: "B" }] }), ["A"]);
 
+const cacheNow = Date.now();
+const tenDaysMs = 10 * 24 * 60 * 60 * 1_000;
 const checkpoint = {
   _exam: { provider: "microsoft", name: "az-900" },
+  scrapedAt: new Date(cacheNow).toISOString(),
   questionCount: 3,
   questions: [{ id: "q1", number: 1 }, { id: "q2", number: 2 }, { id: "q61", number: 61 }],
   _checkpoint: { completedPages: [1, 2], nextDetailRoute: 62 },
@@ -74,12 +78,31 @@ assert.equal(resumeState(checkpoint, { provider: "microsoft", name: "az-900" }).
 
 const longSlugCache = {
   _exam: { provider: "amazon", name: "aws-certified-ai-practitioner-aif-c01" },
+  scrapedAt: new Date(cacheNow).toISOString(),
   questionCount: 1,
   questions: [{ id: "aif-1", number: 1 }],
 };
 assert.equal(completeCachedExam(longSlugCache, "AIF-C01", null), true);
 assert.equal(completeCachedExam(longSlugCache, "AIF-C01", "microsoft"), false);
 assert.equal(completeCachedExam(longSlugCache, "AIF-C02", null), false);
+const originalNow = Date.now;
+Date.now = () => cacheNow;
+try {
+  for (const [scrapedAt, expectedFresh] of [
+    [new Date(cacheNow - tenDaysMs + 1).toISOString(), true],
+    [new Date(cacheNow - tenDaysMs).toISOString(), false],
+    [new Date(cacheNow - tenDaysMs - 1).toISOString(), false],
+    [undefined, false],
+    ["invalid", false],
+    [new Date(cacheNow + 1).toISOString(), false],
+  ]) {
+    const datedCheckpoint = { ...checkpoint, scrapedAt };
+    assert.equal(completeCachedExam(datedCheckpoint, "az-900", "microsoft"), expectedFresh);
+    assert.equal(resumeState(datedCheckpoint, checkpoint._exam) !== null, expectedFresh);
+  }
+} finally {
+  Date.now = originalNow;
+}
 assert.deepEqual(
   stripSourceMetadata({
     source: `${SOURCE_ORIGIN}/exams/amazon/example/1`,
@@ -129,6 +152,85 @@ try {
   );
 } finally {
   globalThis.fetch = originalFetch;
+}
+
+const cacheDirectory = await mkdtemp(path.join(os.tmpdir(), "exam-cache-test-"));
+const previousPreviewFile = process.env.EXAM_PREVIEW_FILE;
+const questionsFile = path.join(cacheDirectory, "questions.json");
+const checkpointFile = path.join(cacheDirectory, "checkpoint.json");
+const sourceExamPath = "/exams/amazon/aws-certified-ai-practitioner-aif-c01/1";
+const sourceQuestion = {
+  questionNumber: 1,
+  questionId: "fresh-1",
+  definition: { stemRaw: "Fresh source question", choices: [{ text: "Fresh answer", correct: true }] },
+};
+const sourceHtml = `<strong>1</strong> Questions<script>self.__next_f.push(${JSON.stringify([1, `0:${JSON.stringify(sourceQuestion)}\n`])})</script>`;
+const requestedUrls = [];
+globalThis.fetch = async (url) => {
+  requestedUrls.push(String(url));
+  const pathname = new URL(url).pathname;
+  const body = pathname === "/exams"
+    ? `<a href="${sourceExamPath}">AIF-C01</a>`
+    : pathname === sourceExamPath ? sourceHtml : null;
+  const response = new Response(body, { status: body === null ? 404 : 200 });
+  Object.defineProperty(response, "url", { value: String(url) });
+  return response;
+};
+Date.now = () => cacheNow;
+process.env.EXAM_PREVIEW_FILE = checkpointFile;
+try {
+  const freshScrapedAt = new Date(cacheNow - tenDaysMs + 1).toISOString();
+  for (const [scrapedAt, refresh, expectedCacheHit] of [
+    [freshScrapedAt, false, true],
+    [new Date(cacheNow - tenDaysMs).toISOString(), false, false],
+    [new Date(cacheNow - tenDaysMs - 1).toISOString(), false, false],
+    [undefined, false, false],
+    ["invalid", false, false],
+    [new Date(cacheNow + 1).toISOString(), false, false],
+    [freshScrapedAt, true, false],
+  ]) {
+    const cached = { ...longSlugCache, title: "Cached exam", pages: 1, scrapedAt };
+    await writeFile(questionsFile, JSON.stringify(cached), "utf8");
+    await writeFile(checkpointFile, JSON.stringify({
+      ...cached, _checkpoint: { completedPages: [1], nextDetailRoute: 2 },
+    }), "utf8");
+    requestedUrls.length = 0;
+    const options = { exam: "AIF-C01", outputDir: cacheDirectory, requestDelayMs: 0, skipImages: true, refresh };
+    const result = await scrape(options);
+    const persisted = JSON.parse(await readFile(questionsFile, "utf8"));
+    if (expectedCacheHit) {
+      assert.deepEqual(requestedUrls, []);
+      assert.equal(result.scrapedAt, scrapedAt);
+      assert.equal(persisted.scrapedAt, scrapedAt);
+      await scrape(options);
+      assert.deepEqual(requestedUrls, [], "reusing a cache must not extend its TTL");
+      assert.equal(JSON.parse(await readFile(questionsFile, "utf8")).scrapedAt, scrapedAt);
+    } else {
+      assert.deepEqual(requestedUrls, [`${SOURCE_ORIGIN}/exams`, `${SOURCE_ORIGIN}${sourceExamPath}`]);
+      assert.equal(result.questions[0].definition.stemRaw, "Fresh source question");
+      assert.equal(persisted.questions[0].id, "fresh-1");
+      assert.equal(persisted.scrapedAt, result.scrapedAt);
+      assert.ok(Date.parse(result.scrapedAt) >= cacheNow);
+    }
+  }
+  await rm(questionsFile);
+  await writeFile(checkpointFile, JSON.stringify({
+    ...longSlugCache, title: "Expired checkpoint", pages: 1,
+    scrapedAt: new Date(cacheNow - tenDaysMs).toISOString(),
+    _checkpoint: { completedPages: [1], nextDetailRoute: 2 },
+  }), "utf8");
+  requestedUrls.length = 0;
+  const resumed = await scrape({ exam: "AIF-C01", outputDir: cacheDirectory, requestDelayMs: 0, skipImages: true });
+  assert.deepEqual(requestedUrls, [`${SOURCE_ORIGIN}/exams`, `${SOURCE_ORIGIN}${sourceExamPath}`]);
+  assert.equal(resumed.questions[0].id, "fresh-1", "an expired checkpoint must not supply old questions");
+} finally {
+  globalThis.fetch = originalFetch;
+  Date.now = originalNow;
+  if (previousPreviewFile === undefined) delete process.env.EXAM_PREVIEW_FILE;
+  else process.env.EXAM_PREVIEW_FILE = previousPreviewFile;
+  const temporaryRoot = path.resolve(os.tmpdir()) + path.sep;
+  assert.ok(path.resolve(cacheDirectory).startsWith(temporaryRoot));
+  await rm(cacheDirectory, { recursive: true, force: true });
 }
 
 const html = buildHtml({
